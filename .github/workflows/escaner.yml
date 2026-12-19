@@ -1,0 +1,89 @@
+# Escaner de noticias y precios de Radar Macro (cada 10 min, lo lanza el reloj de Supabase).
+# Corre en este repositorio publico; el codigo es privado y los registros no muestran datos.
+name: Escaner de noticias y precios
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: escaner
+  cancel-in-progress: true
+
+jobs:
+  revisar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - name: Traer el codigo (repositorio privado)
+        uses: actions/checkout@v4
+        with:
+          repository: MasterXbot/Radar--Macro
+          ssh-key: ${{ secrets.CODIGO_DEPLOY_KEY }}
+          ref: main
+          path: codigo
+
+      - name: Recuperar lo ya visto
+        uses: actions/cache/restore@v4
+        with:
+          path: estado_escaner.json
+          key: escaner-${{ github.run_id }}
+          restore-keys: escaner-
+
+      - name: Traer el sitio publicado
+        uses: actions/checkout@v4
+        with:
+          ssh-key: ${{ secrets.SITIO_DEPLOY_KEY }}
+          ref: main
+          path: sitio
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar complementos
+        run: pip install --quiet anthropic cryptography
+
+      - name: Revisar
+        env:
+          TZ: America/New_York
+          RADAR_MINUTOS: "10"
+          RADAR_VIVO: ${{ github.workspace }}/vivo.json
+          RADAR_OPCIONES: ${{ github.workspace }}/opciones.json
+          RADAR_CLAVE_WEB: ${{ secrets.RADAR_CLAVE_WEB }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+        run: |
+          if python codigo/radar.py --escanear estado_escaner.json > registro.txt 2>&1; then
+            echo "Listo (el registro no se publica)"
+          else
+            echo "Fallo el escaner:"; tail -n 1 registro.txt | cut -c1-300
+            exit 1
+          fi
+
+      - name: Publicar feed en vivo
+        if: hashFiles('vivo.json') != ''
+        working-directory: sitio
+        run: |
+          git config user.name "radar-macro-bot"
+          git config user.email "radar-macro-bot@users.noreply.github.com"
+          for i in 1 2 3; do
+            # partir de lo ultimo publicado (por si el informe acaba de salir)
+            git fetch -q --depth 1 origin main && git reset -q --hard FETCH_HEAD
+            cp ../vivo.json vivo.json
+            [ -f ../opciones.json ] && cp ../opciones.json opciones.json
+            git checkout -q --orphan vivo-$i
+            git add -A
+            git commit -q -m "Feed en vivo $(date -u +'%Y-%m-%d %H:%M') UTC"
+            git push -q --force origin vivo-$i:main && exit 0
+            sleep 5
+          done
+          exit 1
+
+      - name: Guardar estado
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: estado_escaner.json
+          key: escaner-${{ github.run_id }}
