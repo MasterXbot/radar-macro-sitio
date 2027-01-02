@@ -1,0 +1,132 @@
+# Informe y renovaciones de Radar Macro. Corre en este repositorio publico (minutos de GitHub
+# Actions ilimitados); el codigo esta en el repositorio privado MasterXbot/Radar--Macro y se
+# descarga con una llave de solo lectura. Las paginas publicadas siguen cifradas y los registros
+# no muestran datos (todo va a un archivo que no se publica).
+name: Radar Macro
+
+on:
+  workflow_dispatch:
+    inputs:
+      reloj:
+        description: "1 = lanzado por el reloj de Supabase"
+        required: false
+        default: "0"
+      modo:
+        description: "auto = completo en los minutos 30-39 y rapido el resto (reloj); completo; refresco"
+        required: false
+        default: "auto"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: radar
+  cancel-in-progress: false
+
+jobs:
+  informe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Traer el codigo (repositorio privado)
+        uses: actions/checkout@v4
+        with:
+          repository: MasterXbot/Radar--Macro
+          ssh-key: ${{ secrets.CODIGO_DEPLOY_KEY }}
+          ref: main
+          path: codigo
+
+      - name: Traer el sitio publicado
+        uses: actions/checkout@v4
+        with:
+          ssh-key: ${{ secrets.SITIO_DEPLOY_KEY }}
+          ref: main
+          path: sitio
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar complementos
+        run: pip install --quiet pypdf anthropic cryptography
+
+      - name: Recuperar cache comun
+        uses: actions/cache/restore@v4
+        with:
+          path: congreso_cache.json
+          key: congreso-${{ github.run_id }}
+          restore-keys: congreso-
+
+      - name: Recuperar datos lentos del ultimo informe completo
+        uses: actions/cache/restore@v4
+        with:
+          path: pesado.pkl
+          key: pesado-${{ github.run_id }}
+          restore-keys: pesado-
+
+      - name: Generar informe
+        env:
+          TZ: America/New_York
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          RADAR_EMAIL_SEC: ${{ secrets.RADAR_EMAIL_SEC }}
+          RADAR_CLAVE_WEB: ${{ secrets.RADAR_CLAVE_WEB }}
+          RADAR_CONGRESO_CACHE: ${{ github.workspace }}/congreso_cache.json
+          RADAR_PESADO: ${{ github.workspace }}/pesado.pkl
+          # Horas UTC en las que Claude escribe el analisis completo; el resto solo actualiza datos
+          IA_HORAS: "11 16 21"
+        run: |
+          ARGS="--sin-abrir --web $GITHUB_WORKSPACE/sitio"
+          H=$(date -u +%H); M=$((10#$(date -u +%M)))
+          RELOJ=0
+          if [ "${{ inputs.reloj }}" = "1" ]; then RELOJ=1; fi
+          MODO="${{ inputs.modo }}"; [ -z "$MODO" ] && MODO=auto
+          if [ "$MODO" = "auto" ]; then
+            if [ "$RELOJ" = "1" ] && { [ "$M" -lt 30 ] || [ "$M" -gt 39 ]; }; then MODO=refresco; else MODO=completo; fi
+          fi
+          if [ "$MODO" = "refresco" ]; then
+            ARGS="$ARGS --sin-ia --refresco"
+          elif [ "$RELOJ" = "1" ] && ! echo " $IA_HORAS " | grep -q " $H "; then
+            ARGS="$ARGS --sin-ia --rapido"
+          fi
+          echo "Modo: $MODO"
+          # repositorio publico: nada de datos en el registro, solo si termino bien o el error
+          if python codigo/radar.py $ARGS > registro.txt 2>&1; then
+            echo "Listo ($(grep -c . registro.txt) lineas de registro, no se publican)"
+          else
+            echo "Fallo el informe:"; tail -n 1 registro.txt | cut -c1-300
+            exit 1
+          fi
+
+      - name: Guardar cache comun
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: congreso_cache.json
+          key: congreso-${{ github.run_id }}
+
+      - name: Guardar datos lentos para las renovaciones de 10 min
+        if: hashFiles('pesado.pkl') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: pesado.pkl
+          key: pesado-${{ github.run_id }}
+
+      - name: Publicar
+        working-directory: sitio
+        run: |
+          git config user.name "radar-macro-bot"
+          git config user.email "radar-macro-bot@users.noreply.github.com"
+          for i in 1 2 3; do
+            # conservar lo que el escaner publico mientras tanto (feed en vivo y opciones)
+            git fetch -q --depth 1 origin main
+            git checkout -q FETCH_HEAD -- vivo.json 2>/dev/null || true
+            git checkout -q FETCH_HEAD -- opciones.json 2>/dev/null || true
+            git checkout -q FETCH_HEAD -- .github 2>/dev/null || true
+            # Un solo commit sin historial: no quedan versiones viejas a la vista
+            git checkout -q --orphan publicado-$i
+            git add -A
+            git commit -q -m "Informe $(date -u +'%Y-%m-%d %H:%M') UTC"
+            git push -q --force origin publicado-$i:main && exit 0
+            sleep 5
+          done
+          exit 1
